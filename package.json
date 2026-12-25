@@ -5,11 +5,11 @@
   "author": "isuh & co",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sumeethibare/autodocs.git"
+    "url": "git+https://github.com/sumeethibare/docdraft.git"
   },
-  "homepage": "https://github.com/sumeethibare/autodocs#readme",
+  "homepage": "https://github.com/sumeethibare/docdraft#readme",
   "bugs": {
-    "url": "https://github.com/sumeethibare/autodocs/issues"
+    "url": "https://github.com/sumeethibare/docdraft/issues"
   },
   "type": "module",
   "bin": {

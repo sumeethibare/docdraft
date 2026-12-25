@@ -1,0 +1,553 @@
+name: Publish
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - package.json
+  workflow_dispatch:
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  prepare:
+    name: Verify & Check Registries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      package_name: ${{ steps.meta.outputs.package_name }}
+      scoped_name: ${{ steps.meta.outputs.scoped_name }}
+      version: ${{ steps.meta.outputs.version }}
+      dist_tag: ${{ steps.meta.outputs.dist_tag }}
+      publish_npm: ${{ steps.check.outputs.publish_npm }}
+      publish_github: ${{ steps.check.outputs.publish_github }}
+      npm_reason: ${{ steps.check.outputs.npm_reason }}
+      github_reason: ${{ steps.check.outputs.github_reason }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Upgrade npm CLI (>=11.5.1)
+        run: |
+          npm install -g "npm@^11.5.1"
+          node <<'EOF'
+          const { execSync } = require("node:child_process");
+
+          function parseSemver(raw) {
+            const match = raw.trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
+            if (!match) {
+              throw new Error(`Unable to parse version: ${raw}`);
+            }
+            return match.slice(1, 4).map(Number);
+          }
+
+          function isGte(actual, min) {
+            for (let i = 0; i < 3; i += 1) {
+              if (actual[i] !== min[i]) return actual[i] > min[i];
+            }
+            return true;
+          }
+
+          const nodeVer = process.version;
+          const npmVer = execSync("npm --version", { encoding: "utf8" }).trim();
+          console.log(`Node.js: ${nodeVer}`);
+          console.log(`npm CLI: ${npmVer}`);
+
+          if (!isGte(parseSemver(nodeVer), [22, 14, 0])) {
+            throw new Error(`Node.js >=22.14.0 is required for npm Trusted Publishing (got ${nodeVer}).`);
+          }
+          if (!isGte(parseSemver(npmVer), [11, 5, 1])) {
+            throw new Error(`npm >=11.5.1 is required for npm Trusted Publishing (got ${npmVer}).`);
+          }
+          EOF
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
+
+      - name: Verify CLI entrypoint
+        run: |
+          node dist/cli/index.js --version
+          node dist/cli/index.js --help
+
+      - name: Resolve package metadata and dist-tag
+        id: meta
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_FULL: ${{ github.repository }}
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const pkgName = pkg.name;
+          const version = pkg.version;
+
+          if (typeof pkgName !== "string" || !pkgName.trim()) {
+            throw new Error("package.json is missing a valid 'name' field.");
+          }
+          if (pkgName.startsWith("@")) {
+            throw new Error(`Expected an unscoped npm package name, got '${pkgName}'.`);
+          }
+          if (typeof version !== "string" || !version.trim()) {
+            throw new Error("package.json is missing a valid 'version' field.");
+          }
+
+          const owner = (process.env.REPO_OWNER || "").trim().toLowerCase();
+          if (!owner) {
+            throw new Error("GITHUB repository owner is missing.");
+          }
+
+          const scopedName = `@${owner}/${pkgName}`;
+
+          const semverMatch = version.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
+          if (!semverMatch) {
+            throw new Error(`Invalid semantic version in package.json: '${version}'.`);
+          }
+
+          let distTag = "latest";
+          const prerelease = semverMatch[4];
+          if (prerelease) {
+            const firstId = prerelease.split(".")[0];
+            if (/^[A-Za-z][A-Za-z0-9-]*$/.test(firstId)) {
+              distTag = firstId.toLowerCase();
+            } else {
+              distTag = "next";
+            }
+          }
+
+          const repoUrl = typeof pkg.repository === "string" ? pkg.repository : pkg.repository?.url || "";
+          const expectedRepo = (process.env.REPO_FULL || "").toLowerCase();
+          if (expectedRepo && !repoUrl.toLowerCase().includes(`github.com/${expectedRepo}`)) {
+            console.warn(
+              `::warning::package.json repository URL ('${repoUrl}') does not appear to match '${process.env.REPO_FULL}'. npm provenance and GitHub Packages authorization may fail.`
+            );
+          }
+
+          const out = [
+            `package_name=${pkgName}`,
+            `scoped_name=${scopedName}`,
+            `version=${version}`,
+            `dist_tag=${distTag}`,
+          ].join("\n") + "\n";
+
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, out);
+          console.log(`npm package:            ${pkgName}`);
+          console.log(`GitHub Packages name:   ${scopedName}`);
+          console.log(`Version:                ${version}`);
+          console.log(`Dist-tag:               ${distTag}`);
+          EOF
+
+      - name: Check existing versions in both registries
+        id: check
+        env:
+          PACKAGE_NAME: ${{ steps.meta.outputs.package_name }}
+          SCOPED_NAME: ${{ steps.meta.outputs.scoped_name }}
+          PACKAGE_VERSION: ${{ steps.meta.outputs.version }}
+          GH_PACKAGES_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+          const os = require("node:os");
+          const path = require("node:path");
+          const { spawnSync } = require("node:child_process");
+
+          const pkgName = process.env.PACKAGE_NAME;
+          const scopedName = process.env.SCOPED_NAME;
+          const version = process.env.PACKAGE_VERSION;
+          const ghToken = process.env.GH_PACKAGES_TOKEN;
+          const scope = scopedName.split("/")[0];
+
+          function checkVersionExists({ name, registry, envOverrides }) {
+            const spec = `${name}@${version}`;
+            const childEnv = {
+              ...process.env,
+              NO_UPDATE_NOTIFIER: "1",
+              NPM_CONFIG_UPDATE_NOTIFIER: "false",
+              ...envOverrides,
+            };
+            delete childEnv.NPM_TOKEN;
+            delete childEnv.GH_PACKAGES_TOKEN;
+
+            const result = spawnSync(
+              "npm",
+              ["view", spec, "version", `--registry=${registry}`, "--json"],
+              { encoding: "utf8", env: childEnv }
+            );
+
+            if (result.error) {
+              throw new Error(`Failed to execute npm view for ${spec} on ${registry}: ${result.error.message}`);
+            }
+
+            const stdout = (result.stdout || "").trim();
+            const stderr = (result.stderr || "").trim();
+
+            if (result.status === 0) {
+              if (!stdout) {
+                return false;
+              }
+              try {
+                const parsed = JSON.parse(stdout);
+                if (parsed === version) return true;
+                if (Array.isArray(parsed) && parsed.includes(version)) return true;
+                throw new Error(`Unexpected npm view output for ${spec} on ${registry}: ${stdout}`);
+              } catch (err) {
+                if (stdout === version) return true;
+                throw new Error(`Failed to parse npm view output for ${spec} on ${registry}: ${err.message}`);
+              }
+            }
+
+            const combined = `${stdout}\n${stderr}`;
+            let errorCode = "";
+            try {
+              const parsedErr = JSON.parse(stdout);
+              errorCode = parsedErr?.error?.code || "";
+            } catch {
+              // Fall back to pattern matching on stderr/stdout.
+            }
+
+            const isNotFound =
+              errorCode === "E404" ||
+              /\bE404\b/.test(combined) ||
+              /404\s+Not\s+Found/i.test(combined) ||
+              /No match found for version/i.test(combined);
+
+            if (isNotFound) {
+              return false;
+            }
+
+            throw new Error(
+              `Registry check failed for ${spec} on ${registry} (exit ${result.status}):\n${stderr || stdout}`
+            );
+          }
+
+          // Check public npm registry (unauthenticated, no token leakage)
+          const npmExists = checkVersionExists({
+            name: pkgName,
+            registry: "https://registry.npmjs.org",
+            envOverrides: { NODE_AUTH_TOKEN: undefined },
+          });
+
+          // Check GitHub Packages using an isolated temporary .npmrc
+          const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-pkg-check-"));
+          let ghExists = false;
+          try {
+            const npmrcPath = path.join(tmpDir, ".npmrc");
+            fs.writeFileSync(
+              npmrcPath,
+              `${scope}:registry=https://npm.pkg.github.com\n//npm.pkg.github.com/:_authToken=\${NODE_AUTH_TOKEN}\n`,
+              { mode: 0o600 }
+            );
+            ghExists = checkVersionExists({
+              name: scopedName,
+              registry: "https://npm.pkg.github.com",
+              envOverrides: {
+                NODE_AUTH_TOKEN: ghToken,
+                NPM_CONFIG_USERCONFIG: npmrcPath,
+              },
+            });
+          } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+          }
+
+          const out = [
+            `publish_npm=${!npmExists}`,
+            `publish_github=${!ghExists}`,
+            `npm_reason=${npmExists ? "already exists" : "pending publish"}`,
+            `github_reason=${ghExists ? "already exists" : "pending publish"}`,
+          ].join("\n") + "\n";
+
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, out);
+          console.log(`npmjs.org (${pkgName}@${version}): ${npmExists ? "EXISTS — will skip" : "NOT FOUND — will publish"}`);
+          console.log(`GitHub Packages (${scopedName}@${version}): ${ghExists ? "EXISTS — will skip" : "NOT FOUND — will publish"}`);
+          EOF
+
+      - name: Upload built dist artifact
+        if: steps.check.outputs.publish_npm == 'true' || steps.check.outputs.publish_github == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-files
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-npm:
+    name: Publish to npmjs.org
+    needs: prepare
+    if: needs.prepare.outputs.publish_npm == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-files
+          path: dist
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Upgrade npm CLI (>=11.5.1)
+        run: |
+          npm install -g "npm@^11.5.1"
+          node <<'EOF'
+          const { execSync } = require("node:child_process");
+
+          function parseSemver(raw) {
+            const match = raw.trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
+            if (!match) {
+              throw new Error(`Unable to parse version: ${raw}`);
+            }
+            return match.slice(1, 4).map(Number);
+          }
+
+          function isGte(actual, min) {
+            for (let i = 0; i < 3; i += 1) {
+              if (actual[i] !== min[i]) return actual[i] > min[i];
+            }
+            return true;
+          }
+
+          const nodeVer = process.version;
+          const npmVer = execSync("npm --version", { encoding: "utf8" }).trim();
+          console.log(`Node.js: ${nodeVer}`);
+          console.log(`npm CLI: ${npmVer}`);
+
+          if (!isGte(parseSemver(nodeVer), [22, 14, 0])) {
+            throw new Error(`Node.js >=22.14.0 is required (got ${nodeVer}).`);
+          }
+          if (!isGte(parseSemver(npmVer), [11, 5, 1])) {
+            throw new Error(`npm >=11.5.1 is required (got ${npmVer}).`);
+          }
+          EOF
+
+      - name: Inspect npm tarball contents
+        run: |
+          npm pack --dry-run
+
+      - name: Publish to npmjs.org (OIDC Trusted Publishing)
+        env:
+          DIST_TAG: ${{ needs.prepare.outputs.dist_tag }}
+          PACKAGE_NAME: ${{ needs.prepare.outputs.package_name }}
+          PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          unset NPM_TOKEN NODE_AUTH_TOKEN
+          echo "Publishing ${PACKAGE_NAME}@${PACKAGE_VERSION} with dist-tag '${DIST_TAG}' to https://registry.npmjs.org"
+          npm publish --ignore-scripts --registry=https://registry.npmjs.org --access public --tag "${DIST_TAG}"
+
+  publish-github:
+    name: Publish to GitHub Packages
+    needs: prepare
+    if: needs.prepare.outputs.publish_github == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-files
+          path: dist
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Upgrade npm CLI (>=11.5.1)
+        run: |
+          npm install -g "npm@^11.5.1"
+          npm --version
+
+      - name: Stage scoped package distribution
+        id: stage
+        env:
+          SCOPED_NAME: ${{ needs.prepare.outputs.scoped_name }}
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+          const os = require("node:os");
+          const path = require("node:path");
+
+          const scopedName = process.env.SCOPED_NAME;
+          const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-pkg-stage-"));
+
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const filesToCopy = Array.isArray(pkg.files) ? pkg.files : ["dist", "README.md", "LICENSE"];
+
+          for (const entry of filesToCopy) {
+            if (!fs.existsSync(entry)) {
+              throw new Error(`Required distributable asset missing: ${entry}`);
+            }
+            const dest = path.join(stagingDir, entry);
+            fs.cpSync(entry, dest, { recursive: true });
+          }
+
+          const stagedPkg = {
+            ...pkg,
+            name: scopedName,
+            publishConfig: {
+              ...(pkg.publishConfig && typeof pkg.publishConfig === "object" ? pkg.publishConfig : {}),
+              registry: "https://npm.pkg.github.com",
+            },
+          };
+
+          if (stagedPkg.scripts && typeof stagedPkg.scripts === "object") {
+            const { prepublishOnly: _removed, ...remainingScripts } = stagedPkg.scripts;
+            if (Object.keys(remainingScripts).length > 0) {
+              stagedPkg.scripts = remainingScripts;
+            } else {
+              delete stagedPkg.scripts;
+            }
+          }
+
+          fs.writeFileSync(
+            path.join(stagingDir, "package.json"),
+            JSON.stringify(stagedPkg, null, 2) + "\n",
+            "utf8"
+          );
+
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `staging_dir=${stagingDir}\n`);
+          console.log(`Staged scoped package '${scopedName}@${pkg.version}' in ${stagingDir}`);
+          EOF
+
+      - name: Inspect GitHub Packages tarball contents
+        env:
+          STAGING_DIR: ${{ steps.stage.outputs.staging_dir }}
+        run: |
+          cd "${STAGING_DIR}"
+          npm pack --dry-run
+
+      - name: Publish to GitHub Packages
+        env:
+          STAGING_DIR: ${{ steps.stage.outputs.staging_dir }}
+          SCOPED_NAME: ${{ needs.prepare.outputs.scoped_name }}
+          PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
+          DIST_TAG: ${{ needs.prepare.outputs.dist_tag }}
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SCOPE="${SCOPED_NAME%%/*}"
+          NPMRC_FILE="${STAGING_DIR}/.npmrc"
+          umask 077
+          printf '%s:registry=https://npm.pkg.github.com\n//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n' "${SCOPE}" > "${NPMRC_FILE}"
+          echo "Publishing ${SCOPED_NAME}@${PACKAGE_VERSION} with dist-tag '${DIST_TAG}' to https://npm.pkg.github.com"
+          cd "${STAGING_DIR}"
+          NPM_CONFIG_USERCONFIG="${NPMRC_FILE}" npm publish --ignore-scripts --tag "${DIST_TAG}"
+
+      - name: Clean up staging directory
+        if: always() && steps.stage.outputs.staging_dir != ''
+        env:
+          STAGING_DIR: ${{ steps.stage.outputs.staging_dir }}
+        run: |
+          rm -rf "${STAGING_DIR}"
+
+  report:
+    name: Publication Summary
+    needs:
+      - prepare
+      - publish-npm
+      - publish-github
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+
+    steps:
+      - name: Write summary and enforce result
+        env:
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          NPM_RESULT: ${{ needs.publish-npm.result }}
+          GITHUB_RESULT: ${{ needs.publish-github.result }}
+          PACKAGE_NAME: ${{ needs.prepare.outputs.package_name }}
+          SCOPED_NAME: ${{ needs.prepare.outputs.scoped_name }}
+          PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
+          DIST_TAG: ${{ needs.prepare.outputs.dist_tag }}
+          NPM_REASON: ${{ needs.prepare.outputs.npm_reason }}
+          GITHUB_REASON: ${{ needs.prepare.outputs.github_reason }}
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+
+          function formatStatus(jobResult, reason, prepareResult) {
+            if (prepareResult !== "success") {
+              return `not run (prepare: ${prepareResult})`;
+            }
+            if (jobResult === "success") return "published";
+            if (jobResult === "skipped") return `skipped (${reason || "already exists"})`;
+            return jobResult || "unknown";
+          }
+
+          const prepareResult = process.env.PREPARE_RESULT;
+          const npmResult = process.env.NPM_RESULT;
+          const githubResult = process.env.GITHUB_RESULT;
+
+          const pkgName = process.env.PACKAGE_NAME || "docdraft";
+          const scopedName = process.env.SCOPED_NAME || "n/a";
+          const version = process.env.PACKAGE_VERSION || "n/a";
+          const distTag = process.env.DIST_TAG || "n/a";
+
+          const npmSummary = formatStatus(npmResult, process.env.NPM_REASON, prepareResult);
+          const ghSummary = formatStatus(githubResult, process.env.GITHUB_REASON, prepareResult);
+
+          const markdown = [
+            "## Dual npm Publish Summary",
+            "",
+            `- **Version:** \`${version}\``,
+            `- **Dist-tag:** \`${distTag}\``,
+            "",
+            "| Registry | Package | Result |",
+            "| --- | --- | --- |",
+            `| npmjs.org | \`${pkgName}\` | ${npmSummary} |`,
+            `| GitHub Packages | \`${scopedName}\` | ${ghSummary} |`,
+            "",
+          ].join("\n");
+
+          console.log(markdown);
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, markdown);
+          }
+
+          const failures = [];
+          if (prepareResult !== "success") failures.push(`prepare (${prepareResult})`);
+          if (npmResult === "failure" || npmResult === "cancelled") failures.push(`publish-npm (${npmResult})`);
+          if (githubResult === "failure" || githubResult === "cancelled") failures.push(`publish-github (${githubResult})`);
+
+          if (failures.length > 0) {
+            console.error(`::error::Workflow failed due to: ${failures.join(", ")}`);
+            process.exit(1);
+          }
+          EOF
