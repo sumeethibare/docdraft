@@ -1,0 +1,60 @@
+{
+  "name": "docdraft",
+  "version": "0.1.0-beta.0",
+  "description": "Generate a useful first draft of project documentation from the code that already exists.",
+  "author": "isuh & co",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sumeethibare/autodocs.git"
+  },
+  "homepage": "https://github.com/sumeethibare/autodocs#readme",
+  "bugs": {
+    "url": "https://github.com/sumeethibare/autodocs/issues"
+  },
+  "type": "module",
+  "bin": {
+    "docdraft": "dist/cli/index.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+  },
+  "keywords": [
+    "documentation",
+    "docs",
+    "docdraft",
+    "autodocs",
+    "typescript",
+    "javascript",
+    "jsdoc",
+    "tsdoc",
+    "markdown",
+    "cli",
+    "isuh"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "typescript": "^5.9.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsup": "^9.0.0",
+    "vitest": "^5.1.2"
+  }
+}
