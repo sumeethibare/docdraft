@@ -1,6 +1,6 @@
 {
   "name": "docdraft",
-  "version": "0.1.0-beta.0",
+  "version": "0.1.0-beta.1",
   "description": "Generate a useful first draft of project documentation from the code that already exists.",
   "author": "isuh & co",
   "repository": {
